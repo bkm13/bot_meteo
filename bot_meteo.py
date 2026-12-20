@@ -5,7 +5,9 @@ Bot Meteo - Resumen diario de estación meteorológica (Weather Underground)
 Modos de ejecución (systemd timers):
   resumen   21:00  - Mensaje informativo del día + snapshot de lluvia/viento
   registro  23:57  - Registro definitivo del día (Excel, récords, lluvia en
-                     lluvia_historica.csv, GitHub), silencioso
+                     lluvia_historica.csv, GitHub), silencioso. Si ha llovido
+                     después de las 21:00, publica la actualización también
+                     en Facebook (acumulados de mes y año hidrológico)
   mensual   día 1  - Medias del mes anterior en medias_mensuales.xlsx + GitHub
   curiosidad        - De vez en cuando, un dato curioso de la serie de lluvia
                       desde 1993 (curiosidad forzar = enviar siempre)
@@ -990,9 +992,10 @@ def guardar_snapshot(resumen, hoy):
         log.warning("No se pudo guardar el snapshot: %s", e)
 
 
-def novedades_desde_snapshot(resumen, hoy, total_hidro=None, total_mes=None):
+def novedades_desde_snapshot(resumen, hoy, total_hidro=None, total_mes=None, publico=False):
     """Compara el día completo con la foto de las 21:00.
-    Devuelve lista de líneas si llovió más o el viento superó la racha."""
+    Devuelve lista de líneas si llovió más o el viento superó la racha.
+    publico=True (Facebook): L/m² y meses con mayúscula."""
     if not SNAPSHOT_PATH.exists():
         return []
     try:
@@ -1005,21 +1008,24 @@ def novedades_desde_snapshot(resumen, hoy, total_hidro=None, total_mes=None):
         return []
 
     lineas = []
+    unidad = "L/m²" if publico else "mm"
 
     lluvia_2100 = snap.get("lluvia") or 0.0
     lluvia_final = resumen["lluvia"] or 0.0
     if lluvia_final > lluvia_2100 + 0.01:
         delta = lluvia_final - lluvia_2100
+        etiqueta = "Lluvia total del día" if publico else "Lluvia"
+        cola = "" if publico else " en el día"
         lineas.append(
-            f"🌧 Lluvia: <b>{lluvia_final:.1f} mm</b> en el día "
-            f"(+{delta:.1f} mm desde las 21:00)"
+            f"🌧 {etiqueta}: <b>{lluvia_final:.1f} {unidad}</b>{cola} "
+            f"(+{delta:.1f} {unidad} desde las 21:00)"
             + texto_detalle_lluvia(
                 resumen.get("lluvia_ini"), resumen.get("lluvia_fin"),
                 resumen.get("intensidad_max"), resumen.get("hora_intensidad"),
             )
         )
         # Los acumulados dados a las 21:00 han cambiado: se actualizan
-        for linea in (linea_mes(total_mes, hoy), linea_hidro(total_hidro, hoy)):
+        for linea in (linea_mes(total_mes, hoy, publico), linea_hidro(total_hidro, hoy, publico)):
             if linea:
                 lineas.append(linea)
 
@@ -1033,6 +1039,15 @@ def novedades_desde_snapshot(resumen, hoy, total_hidro=None, total_mes=None):
         )
 
     return lineas
+
+
+def titulo_novedades(hoy, publico=False):
+    if publico:
+        return (f"🌙 <b>Actualización de la noche — {DIAS_SEMANA[hoy.weekday()]} {hoy.day} de "
+                f"{NOMBRES_MES[hoy.month].capitalize()} de {hoy.year}</b>\n\n"
+                "Ha seguido lloviendo después del resumen de las 21:00. "
+                "Estos son los datos definitivos del día:")
+    return f"🌙 <b>Novedades desde las 21:00 — {hoy.strftime('%d/%m/%Y')}</b>"
 
 
 def _fmt(valor, unidad=""):
@@ -1338,18 +1353,28 @@ def main():
         bloques = []
 
         novedades = novedades_desde_snapshot(resumen, hoy, total_hidro, total_mes)
-        if novedades and any(l.startswith("🌧") for l in novedades):
+        llovio_despues = any(l.startswith("🌧") for l in novedades)
+        historia = []
+        if llovio_despues:
             # Ha seguido lloviendo tras las 21:00: comparación con el total final
+            # (la misma frase en Telegram y en Facebook)
             try:
                 _, historia = lineas_historia_dia(resumen["lluvia"], hoy, con_mes=False, maximo=1)
-                novedades += historia
             except Exception as e:
                 log.warning("No se pudo comparar con la serie histórica: %s", e)
         if novedades:
-            bloques.append(
-                "\n".join([f"🌙 <b>Novedades desde las 21:00 — {hoy.strftime('%d/%m/%Y')}</b>"]
-                          + novedades)
-            )
+            bloques.append("\n".join([titulo_novedades(hoy)] + novedades + historia))
+
+        if llovio_despues:
+            # Los acumulados del mes y del año hidrológico publicados a las 21:00
+            # ya no valen: se publica la actualización también en Facebook para
+            # que al día siguiente las cifras cuadren. Solo racha de viento → no.
+            novedades_fb = novedades_desde_snapshot(resumen, hoy, total_hidro, total_mes,
+                                                    publico=True)
+            texto_fb = titulo_novedades(hoy, publico=True) + "\n\n" + "\n".join(novedades_fb)
+            if historia:
+                texto_fb += "\n\n" + "\n\n".join(historia)
+            publicar_facebook(texto_fb)
 
         if batidos:
             lineas = [f"🏆 <b>Récord batido el {hoy.strftime('%d/%m/%Y')}</b>"]
